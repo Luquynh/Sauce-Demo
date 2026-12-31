@@ -1,0 +1,137 @@
+name: e2e
+
+# One job per account, in parallel. Usernames come from the repository variable
+# SAUCE_USERS (comma-separated), the password from the secret SAUCE_PASSWORD.
+# Nothing about accounts is written in this file or in the code.
+
+on:
+  push:
+  pull_request:
+  # Scheduled run, off while trying the workflow out. Uncomment to enable.
+  # schedule:
+  #   - cron: '0 1 * * 1-5' # 08:00 Vietnam time, Monday-Friday (cron is UTC)
+  workflow_dispatch:
+    inputs:
+      users:
+        description: 'Comma-separated users for this run (empty = variable SAUCE_USERS)'
+        required: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      users: ${{ steps.split.outputs.users }}
+    steps:
+      - id: split
+        env:
+          SAUCE_USERS: ${{ inputs.users || vars.SAUCE_USERS }}
+        run: |
+          users=$(jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))' <<< "$SAUCE_USERS")
+          if [ "$users" = "[]" ]; then echo "::error::Set repository variable SAUCE_USERS"; exit 1; fi
+          echo "users=$users" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false # one account failing must not cancel the others
+      matrix:
+        user: ${{ fromJSON(needs.plan.outputs.users) }}
+    name: test (${{ matrix.user }})
+    env:
+      CI: true
+      SAUCE_USERS: ${{ matrix.user }}
+      SAUCE_PASSWORD: ${{ secrets.SAUCE_PASSWORD }}
+      # The locked-out case needs no logged-in account: run it in the first job only.
+      SAUCE_LOCKED_OUT_USER: ${{ strategy.job-index == 0 && vars.SAUCE_LOCKED_OUT_USER || '' }}
+      # Unique blob file per job so the merge step does not overwrite reports.
+      PLAYWRIGHT_BLOB_OUTPUT_NAME: report-${{ strategy.job-index }}.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: blob-report-${{ strategy.job-index }}
+          path: blob-report/
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: allure-results-${{ strategy.job-index }}
+          path: allure-results/
+          retention-days: 1
+      # Small, text-only failure info (error + page snapshot): enough to fix most failures
+      # without downloading traces or videos.
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() }}
+        with:
+          name: failures-${{ matrix.user }}
+          path: test-results/**/error-context.md
+          retention-days: 7
+
+  report:
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      # Playwright HTML report: merge the per-user blob reports.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: blob-report-*
+          path: all-blob-reports
+          merge-multiple: true
+      - run: npx playwright merge-reports --reporter html ./all-blob-reports
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 14
+
+      # Allure report: result files from every user go into one folder, then one report.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: allure-results-*
+          path: allure-results
+          merge-multiple: true
+      - run: npx allure generate ./allure-results --clean --name "SauceDemo e2e"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: allure-report
+          path: allure-report/
+          retention-days: 14
+      # Hand the Allure report to the Pages job (main branch only).
+      - uses: actions/upload-pages-artifact@v3
+        if: ${{ github.ref == 'refs/heads/main' }}
+        with:
+          path: allure-report/
+
+  # Publishes the Allure report as a website. Needs Settings > Pages > Source: GitHub Actions.
+  # Note: a Pages site can be public; keep it off for a public repo with sensitive results.
+  pages:
+    needs: report
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
